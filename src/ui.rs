@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::execute;
@@ -51,8 +52,34 @@ pub const FIELD_KEY: &str = sgr!(93, 44);
 pub const MIN_WIDTH: i32 = 50;
 pub const MIN_HEIGHT: i32 = 16;
 
+/// One character position on screen: the character and an index into the
+/// frame's style table.
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: char,
+    style: u16,
+}
+
+/// What was last written to the terminal, so the next frame can send only changes.
+struct Frame {
+    width: i32,
+    height: i32,
+    cells: Vec<Cell>,
+    styles: Vec<String>,
+}
+
+/// The previous frame. None means the next flush must repaint everything.
+static PREVIOUS: Mutex<Option<Frame>> = Mutex::new(None);
+
+/// Force the next flush to repaint the whole screen.
+fn forget_previous_frame() {
+    let mut previous = PREVIOUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *previous = None;
+}
+
 /// Enter full-screen raw mode.
 pub fn resume() -> io::Result<()> {
+    forget_previous_frame();
     terminal::enable_raw_mode()?;
     execute!(
         io::stdout(),
@@ -65,6 +92,7 @@ pub fn resume() -> io::Result<()> {
 
 /// Leave full-screen raw mode and give the normal console back.
 pub fn suspend() -> io::Result<()> {
+    forget_previous_frame();
     let mut stdout = io::stdout();
     stdout.write_all(RESET.as_bytes())?;
     execute!(
@@ -96,29 +124,47 @@ impl Drop for Terminal {
     }
 }
 
-/// Collects one frame of positioned, styled text and writes it in a single burst.
+/// One frame of styled text, held as a grid of cells.
+///
+/// flush() compares the grid with the previous frame and writes only the
+/// changed part of each row.
 pub struct Screen {
     pub width: i32,
     pub height: i32,
     pub blocked: bool,
-    parts: String,
+    cells: Vec<Cell>,
+    styles: Vec<String>,
+    full: bool,
+    raw: String,
 }
 
 impl Screen {
     pub fn new() -> Screen {
         let (width, height) = terminal::size().unwrap_or((100, 28));
+        let (width, height) = (width as i32, height as i32);
+        let blank = Cell { ch: ' ', style: 0 };
         Screen {
-            width: width as i32,
-            height: height as i32,
+            width,
+            height,
             blocked: false,
-            parts: String::new(),
+            cells: vec![blank; (width.max(0) * height.max(0)) as usize],
+            styles: vec![RESET.to_string()],
+            full: false,
+            raw: String::new(),
         }
     }
 
-    /// Wipe the whole terminal before drawing this frame (used after a resize).
+    /// Repaint the whole terminal with this frame (used after a resize).
     pub fn clear(&mut self) {
-        self.parts.push_str(RESET);
-        self.parts.push_str("\x1b[2J");
+        self.full = true;
+    }
+
+    fn style_index(&mut self, style: &str) -> u16 {
+        if let Some(index) = self.styles.iter().position(|known| known == style) {
+            return index as u16;
+        }
+        self.styles.push(style.to_string());
+        (self.styles.len() - 1) as u16
     }
 
     /// Draw text at a 1-based row and column, clipped to the screen edges.
@@ -133,23 +179,79 @@ impl Screen {
             col = 1;
         }
         let room = (self.width - col + 1).max(0) as usize;
-        let visible: String = text.chars().skip(skip).take(room).collect();
-        if !visible.is_empty() {
-            self.parts
-                .push_str(&format!("\x1b[{};{}H{}{}", row, col, style, visible));
+        if room == 0 {
+            return;
+        }
+        let style = self.style_index(style);
+        let start = ((row - 1) * self.width + (col - 1)) as usize;
+        for (offset, ch) in text.chars().skip(skip).take(room).enumerate() {
+            self.cells[start + offset] = Cell { ch, style };
         }
     }
 
     /// Write the frame. With a cursor position, show the cursor there; otherwise hide it.
     ///
-    /// The frame is wrapped in synchronized-output markers (DEC mode 2026), so the
-    /// terminal holds rendering until the whole frame has arrived. Terminals that
-    /// don't support the mode ignore the markers.
-    pub fn flush(&self, cursor: Option<(i32, i32)>) -> io::Result<()> {
-        let mut out = String::with_capacity(self.parts.len() + 48);
+    /// Only rows that differ from the previous frame are sent, and of those only
+    /// the span from the first to the last changed cell. The output is also
+    /// wrapped in synchronized-output markers (DEC mode 2026), so terminals that
+    /// support them render the frame in one go; others ignore the markers.
+    pub fn flush(self, cursor: Option<(i32, i32)>) -> io::Result<()> {
+        let mut previous = PREVIOUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = String::with_capacity(4096);
         out.push_str("\x1b[?2026h");
-        out.push_str(&self.parts);
-        out.push_str(RESET);
+
+        if self.blocked {
+            out.push_str(&self.raw);
+            *previous = None;
+        } else {
+            let width = self.width.max(0) as usize;
+            let height = self.height.max(0) as usize;
+            let reuse = !self.full
+                && previous
+                    .as_ref()
+                    .map(|frame| frame.width == self.width && frame.height == self.height)
+                    .unwrap_or(false);
+            if !reuse {
+                out.push_str(RESET);
+                out.push_str("\x1b[2J");
+            }
+
+            if width > 0 {
+                for row in 0..height {
+                    let line = &self.cells[row * width..(row + 1) * width];
+                    let (first, last) = match (reuse, previous.as_ref()) {
+                        (true, Some(frame)) => {
+                            let old = &frame.cells[row * width..(row + 1) * width];
+                            let same = |i: usize| {
+                                line[i].ch == old[i].ch
+                                    && self.styles[line[i].style as usize]
+                                        == frame.styles[old[i].style as usize]
+                            };
+                            match (0..width).find(|&i| !same(i)) {
+                                None => continue,
+                                Some(first) => {
+                                    let last = (0..width).rev().find(|&i| !same(i)).unwrap_or(first);
+                                    (first, last)
+                                }
+                            }
+                        }
+                        _ => (0, width - 1),
+                    };
+
+                    out.push_str(&format!("\x1b[{};{}H", row + 1, first + 1));
+                    let mut current: Option<u16> = None;
+                    for cell in &line[first..=last] {
+                        if current != Some(cell.style) {
+                            out.push_str(&self.styles[cell.style as usize]);
+                            current = Some(cell.style);
+                        }
+                        out.push(cell.ch);
+                    }
+                }
+            }
+            out.push_str(RESET);
+        }
+
         match cursor {
             Some((row, col)) if !self.blocked => {
                 out.push_str(&format!("\x1b[{};{}H\x1b[?25h", row, col));
@@ -157,9 +259,20 @@ impl Screen {
             _ => out.push_str("\x1b[?25l"),
         }
         out.push_str("\x1b[?2026l");
+
         let mut stdout = io::stdout().lock();
         stdout.write_all(out.as_bytes())?;
-        stdout.flush()
+        stdout.flush()?;
+
+        if !self.blocked {
+            *previous = Some(Frame {
+                width: self.width,
+                height: self.height,
+                cells: self.cells,
+                styles: self.styles,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -268,7 +381,7 @@ pub fn draw_buttons(scr: &mut Screen, row: i32, left: i32, w: i32, labels: &[&st
 /// Menu bar, patterned desktop, and status bar with key hints.
 pub fn desktop(scr: &mut Screen, hint_markup: &str, status: &str) {
     if scr.width < MIN_WIDTH || scr.height < MIN_HEIGHT {
-        scr.parts.push_str(&format!(
+        scr.raw.push_str(&format!(
             "{}\x1b[2J\x1b[1;1HWindow too small - enlarge to at least {}x{}.",
             RESET, MIN_WIDTH, MIN_HEIGHT
         ));
