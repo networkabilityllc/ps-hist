@@ -16,6 +16,10 @@ use crate::ui::{
     WIN_TEXT, WIN_TITLE,
 };
 
+mod hosts;
+
+use hosts::HostsState;
+
 /// Everything the history browser needs to draw itself.
 pub struct BrowseState {
     query: String,
@@ -33,6 +37,8 @@ pub enum View<'a> {
     Menu(usize),
     /// The history browser in its current state.
     Browse(&'a BrowseState),
+    /// The host list in its current state.
+    Hosts(&'a HostsState),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +184,10 @@ impl App {
             View::Menu(selected) => self.draw_menu(scr, *selected),
             View::Browse(state) => {
                 self.draw_browse(scr, state);
+                Ok(())
+            }
+            View::Hosts(state) => {
+                self.draw_hosts(scr, state);
                 Ok(())
             }
         }
@@ -700,10 +710,7 @@ impl App {
                 }
                 Some(Action::Import) => self.reimport(&under)?,
                 Some(Action::Info) => self.show_info(&under)?,
-                Some(Action::Hosts) => {
-                    let lines = vec!["Browse by host comes in a later step.".to_string()];
-                    self.message_box("Not Yet", &lines, &under)?;
-                }
+                Some(Action::Hosts) => self.hosts()?,
                 None => {}
             }
         }
